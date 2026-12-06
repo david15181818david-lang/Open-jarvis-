@@ -416,7 +416,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
     }
-
     private fun numeroDe(objetivo: String): String? {
         val limpio = objetivo.filter { it.isDigit() || it == '+' }
         val solo = objetivo.all { it.isDigit() || it == ' ' || it == '+' || it == '-' }
@@ -469,4 +468,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun abrirApp(nombre: String): Boolean {
-        val lanzador = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_L
+        val lanzador = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(lanzador, 0)
+        val buscado = nombre.lowercase()
+        val encontrada = apps.firstOrNull {
+            it.loadLabel(packageManager).toString().lowercase().contains(buscado)
+        } ?: return false
+        val intento = packageManager.getLaunchIntentForPackage(encontrada.activityInfo.packageName) ?: return false
+        startActivity(intento)
+        return true
+    }
+
+    override fun onDestroy() {
+        animador?.cancel()
+        tts.shutdown()
+        reconocedor?.destroy()
+        super.onDestroy()
+    }
+}
