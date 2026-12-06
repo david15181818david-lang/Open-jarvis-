@@ -7,14 +7,19 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Bundle
+import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -33,12 +38,17 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val MODELOS = listOf("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash")
+    private val MODELO_VOZ = "gemini-3.8-flash-tts"
+    private val VOZ_JARVIS = "Charon"
     private val NUMERO_EMERGENCIA = "911"
 
     private val SI = setOf("sí", "si", "claro", "dale", "adelante", "confirmo", "hazlo", "ok", "okay",
@@ -58,10 +68,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var desplazador: ScrollView
     private lateinit var orbe: View
     private var animador: ValueAnimator? = null
+    private var pista: AudioTrack? = null
 
     private val cliente = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(75, TimeUnit.SECONDS)
         .build()
 
     private val historial = mutableListOf<Pair<String, String>>()
@@ -78,7 +90,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             arrayOf(
                 Manifest.permission.RECORD_AUDIO,
                 Manifest.permission.CALL_PHONE,
-                Manifest.permission.READ_CONTACTS
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_CALENDAR
             ),
             1
         )
@@ -219,6 +232,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 runOnUiThread { colorOrbe("#4FC3F7") }
             }
         })
+        saludarAlAbrir()
     }
 
     private fun aplicarVoz() {
@@ -233,17 +247,122 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (hombre != null) tts.voice = hombre
     }
 
+    private fun saludarAlAbrir() {
+        val hora = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val saludo = when {
+            hora < 12 -> "Buenos días, señor. ¿Cómo amaneció? Jarvis a su servicio."
+            hora < 19 -> "Buenas tardes, señor. ¿Cómo va su día? Jarvis a su servicio."
+            else -> "Buenas noches, señor. ¿Cómo estuvo su día? Jarvis a su servicio."
+        }
+        hablar(saludo, false, "es-ES")
+    }
+
     private fun hablar(texto: String, luegoEscuchar: Boolean, tag: String = idioma) {
         agregar("Jarvis", texto)
         estado.text = "Jarvis habla..."
-        if (ttsListo) {
-            tts.language = Locale.forLanguageTag(tag)
-            tts.speak(texto, TextToSpeech.QUEUE_FLUSH, null, if (luegoEscuchar) "escuchar" else "decir")
-        } else if (luegoEscuchar) {
-            escuchar()
+        colorOrbe("#FF7043")
+        if (BuildConfig.GEMINI_API_KEY.isEmpty()) {
+            hablarConTelefono(texto, luegoEscuchar, tag)
+            return
+        }
+        Thread {
+            val audio = generarVoz(texto)
+            runOnUiThread {
+                if (audio == null) {
+                    hablarConTelefono(texto, luegoEscuchar, tag)
+                } else {
+                    reproducir(audio, luegoEscuchar)
+                }
+            }
+        }.start()
+    }
+
+    private fun generarVoz(texto: String): ByteArray? {
+        return try {
+            val contenido = JSONObject()
+                .put("type", "text")
+                .put("text", texto)
+                .put("annotations", JSONArray().put(
+                    JSONObject().put("type", "speech_metadata")
+                        .put("style", "warm, calm and elegant British butler, kind and slightly witty")
+                ))
+            val entrada = JSONArray().put(
+                JSONObject().put("type", "user_input").put("content", JSONArray().put(contenido))
+            )
+            val cuerpo = JSONObject()
+                .put("model", MODELO_VOZ)
+                .put("input", entrada)
+                .put("response_format", JSONObject().put("type", "audio").put("mime_type", "audio/l16").put("sample_rate", 24000))
+                .put("generation_config", JSONObject().put("speech_config",
+                    JSONArray().put(JSONObject().put("voice", VOZ_JARVIS))))
+            val pedido = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/interactions")
+                .header("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
+                .post(cuerpo.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val cruda = cliente.newCall(pedido).execute().use { it.body?.string() ?: "" }
+            val raizJson = JSONObject(cruda)
+            if (raizJson.has("error")) return null
+            val pasos = raizJson.getJSONArray("steps")
+            var datos: String? = null
+            for (i in 0 until pasos.length()) {
+                val paso = pasos.getJSONObject(i)
+                if (paso.optString("type") != "model_output") continue
+                val partes = paso.optJSONArray("content") ?: continue
+                for (k in 0 until partes.length()) {
+                    val parte = partes.getJSONObject(k)
+                    if (parte.optString("type") == "audio") datos = parte.optString("data")
+                }
+            }
+            if (datos.isNullOrEmpty()) null else Base64.decode(datos, Base64.DEFAULT)
+        } catch (e: Exception) {
+            null
         }
     }
 
+    private fun reproducir(pcm: ByteArray, luegoEscuchar: Boolean) {
+        Thread {
+            try {
+                pista?.release()
+                val minimo = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val nueva = AudioTrack.Builder()
+                    .setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build())
+                    .setAudioFormat(AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(24000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build())
+                    .setBufferSizeInBytes(maxOf(minimo, pcm.size))
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                pista = nueva
+                nueva.write(pcm, 0, pcm.size)
+                nueva.play()
+                val milis = pcm.size / 2 * 1000L / 24000L
+                Thread.sleep(milis + 300)
+                nueva.stop()
+            } catch (e: Exception) {
+            }
+            runOnUiThread {
+                colorOrbe("#4FC3F7")
+                if (luegoEscuchar) escuchar()
+            }
+        }.start()
+    }
+
+    private fun hablarConTelefono(texto: String, luegoEscuchar: Boolean, tag: String) {
+        if (ttsListo) {
+            tts.language = Locale.forLanguageTag(tag)
+            tts.speak(texto, TextToSpeech.QUEUE_FLUSH, null, if (luegoEscuchar) "escuchar" else "decir")
+        } else {
+            colorOrbe("#4FC3F7")
+            if (luegoEscuchar) escuchar()
+        }
+    }
+    
     private fun escuchar() {
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED) {
@@ -258,6 +377,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val intento = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
         intento.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         intento.putExtra(RecognizerIntent.EXTRA_LANGUAGE, idioma)
+        intento.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+        intento.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+        intento.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
 
         rec.setRecognitionListener(object : RecognitionListener {
             override fun onResults(resultados: Bundle?) {
@@ -285,6 +407,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         rec.startListening(intento)
     }
 
+    private fun limpiarJarvis(texto: String): String {
+        var t = texto.trim()
+        val relleno = listOf("hey", "hola", "oye", "ok", "okay", "buenos días", "buenas tardes", "buenas noches")
+        t = t.replace(Regex("(?i)\\bjarvis\\b"), " ")
+        for (r in relleno) {
+            t = t.replace(Regex("(?i)^\\s*" + r + "\\b[\\s,.!¡¿?]*"), "")
+        }
+        return t.trim(' ', ',', '.', '!', '¡', '¿', '?')
+    }
+
+    private val saludosVariados = listOf(
+        "A sus órdenes, señor.",
+        "Aquí estoy, señor. ¿En qué puedo ayudarle?",
+        "Siempre a su servicio, David.",
+        "Dígame, señor, lo escucho.",
+        "Presente, señor. ¿Qué necesita?"
+    )
+
     private fun procesar(texto: String) {
         agregar("Usted", texto)
         val p = pendiente
@@ -300,9 +440,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             return
         }
+        val nombrado = texto.contains("jarvis", ignoreCase = true)
+        val orden = if (nombrado) limpiarJarvis(texto) else texto
+        if (nombrado && orden.length < 3) {
+            hablar(saludosVariados.random(), true)
+            return
+        }
         colorOrbe("#FFCA28")
         estado.text = "Pensando..."
-        consultar(texto)
+        consultar(orden)
     }
 
     private fun instrucciones(): String {
@@ -313,15 +459,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             "Eres cálido, nunca frío ni robótico. Si el señor parece apurado, responde en una frase corta; si hay tiempo, conversa. " +
             "Habla en $nombreIdioma, salvo que el señor pida traducir algo a otro idioma: entonces la traducción va dentro de respuesta. " +
             "Responde SIEMPRE y SOLO con un JSON válido, sin texto extra, con estas claves: " +
-            "accion (una de: hablar, llamar, whatsapp, abrir, emergencia), " +
-            "objetivo (nombre del contacto o de la aplicación; vacío si no aplica), " +
+            "accion (una de: hablar, llamar, whatsapp, abrir, emergencia, calendario), " +
+            "objetivo (nombre del contacto o de la aplicación, o hoy o mañana si accion es calendario; vacío si no aplica), " +
             "mensaje (texto a enviar por WhatsApp; vacío si no aplica), " +
             "respuesta (lo que dirás en voz alta), " +
             "idioma_voz (código del idioma de la respuesta, por ejemplo es-ES, en-US, ru-RU). " +
             "Reglas: si pide llamar a alguien, accion llamar y respuesta es la pregunta de confirmación, por ejemplo ¿Llamo a mamá, señor?. " +
             "Si pide escribir por WhatsApp, accion whatsapp y respuesta confirma el mensaje antes de enviarlo. " +
             "Si pide llamar a la policía, una ambulancia, bomberos o al 911, accion emergencia y respuesta mínima: ¿Llamo a emergencias, señor?. " +
-            "Si pide abrir una aplicación, accion abrir. En cualquier otro caso, accion hablar."
+            "Si pide abrir una aplicación, accion abrir. " +
+            "Si pregunta por su agenda, calendario o qué tiene que hacer, accion calendario y respuesta una frase corta de aviso. " +
+            "En cualquier otro caso, accion hablar."
     }
 
     private fun consultar(texto: String) {
@@ -358,8 +506,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (raizJson.has("error")) {
                         val e = raizJson.getJSONObject("error")
                         ultimoError = modelo + ": " + e.optString("message", "error")
-                        if (e.optInt("code", 0) == 404) continue
-                        break
+                        continue
                     }
                     val salida = raizJson.getJSONArray("candidates").getJSONObject(0)
                         .getJSONObject("content").getJSONArray("parts")
@@ -370,8 +517,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     runOnUiThread { manejar(j) }
                     return@Thread
                 } catch (e: Exception) {
-                    ultimoError = modelo + ": " + e.message
-                    break
+                    ultimoError = modelo + ": " + (e.message ?: "fallo de conexión")
+                    continue
                 }
             }
             runOnUiThread {
@@ -399,8 +546,52 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     agregar("Jarvis", "No encontré la aplicación $objetivo en su teléfono.")
                 }
             }
+            "calendario" -> {
+                val agenda = leerAgenda(objetivo)
+                hablar(respuesta + " " + agenda, false, tag)
+            }
             else -> hablar(respuesta, false, tag)
         }
+    }
+    
+    private fun leerAgenda(cuando: String): String {
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.READ_CALENDAR)
+            != PackageManager.PERMISSION_GRANTED) {
+            return "No tengo permiso para ver su calendario, señor."
+        }
+        val inicio = Calendar.getInstance()
+        inicio.set(Calendar.HOUR_OF_DAY, 0)
+        inicio.set(Calendar.MINUTE, 0)
+        inicio.set(Calendar.SECOND, 0)
+        if (cuando.contains("mañana", ignoreCase = true)) inicio.add(Calendar.DAY_OF_YEAR, 1)
+        val fin = inicio.clone() as Calendar
+        fin.add(Calendar.DAY_OF_YEAR, 1)
+        val dia = if (cuando.contains("mañana", ignoreCase = true)) "mañana" else "hoy"
+        val eventos = mutableListOf<String>()
+        try {
+            val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
+            android.content.ContentUris.appendId(uri, inicio.timeInMillis)
+            android.content.ContentUris.appendId(uri, fin.timeInMillis)
+            val cursor = contentResolver.query(
+                uri.build(),
+                arrayOf(CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN),
+                null,
+                null,
+                CalendarContract.Instances.BEGIN + " ASC"
+            )
+            cursor?.use {
+                val formato = SimpleDateFormat("HH:mm", Locale.getDefault())
+                while (it.moveToNext()) {
+                    val titulo = it.getString(0) ?: "Evento"
+                    val hora = formato.format(Date(it.getLong(1)))
+                    eventos.add(titulo + " a las " + hora)
+                }
+            }
+        } catch (e: Exception) {
+            return "No pude leer su calendario: " + (e.message ?: "error")
+        }
+        if (eventos.isEmpty()) return "No tiene nada agendado para $dia, señor."
+        return "Para $dia tiene: " + eventos.joinToString(", ") + "."
     }
 
     private fun ejecutar(p: Accion) {
@@ -416,6 +607,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
     }
+
     private fun numeroDe(objetivo: String): String? {
         val limpio = objetivo.filter { it.isDigit() || it == '+' }
         val solo = objetivo.all { it.isDigit() || it == ' ' || it == '+' || it == '-' }
@@ -481,6 +673,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         animador?.cancel()
+        pista?.release()
         tts.shutdown()
         reconocedor?.destroy()
         super.onDestroy()
