@@ -20,6 +20,15 @@ jobs:
         with:
           gradle-version: 8.9
 
+      - name: Descargar modelo de voz en español
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L -o modelo.zip https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip
+          unzip -q modelo.zip -d app/src/main/assets
+          mv app/src/main/assets/vosk-model-small-es-0.42 app/src/main/assets/model-es
+          touch app/src/main/assets/model-es/uuid
+          ls app/src/main/assets/model-es
+
       - name: Compilar APK
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
