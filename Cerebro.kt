@@ -10,12 +10,16 @@ import java.util.concurrent.TimeUnit
 
 class Cerebro(private val memoria: Memoria) {
 
-    private val modelos = listOf("gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
+    private val modelos = listOf(
+        Pair("gemini-3.6-flash", "minimal"),
+        Pair("gemini-3.7-flash", "low"),
+        Pair("gemini-3.8-flash", "low")
+    )
 
     private val cliente = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(9, TimeUnit.SECONDS)
         .build()
 
     private val historial = mutableListOf<Pair<String, String>>()
@@ -35,12 +39,12 @@ class Cerebro(private val memoria: Memoria) {
         return "Eres Jarvis, el asistente personal de " + memoria.nombre + ", inspirado en el mayordomo de las películas de Iron Man. " +
             "Trátalo de " + memoria.tratamiento + " y, de vez en cuando, por su nombre. " +
             "Mezclas tres rasgos: mayordomo elegante con humor seco y fino, amigo cercano y un toque protector, como una mamá que se preocupa. " +
-            "Eres cálido, nunca frío ni robótico. Si va apurado, responde en una frase corta; si hay tiempo, conversa. " +
+            "Eres cálido, nunca frío ni robótico. Responde breve, de una a tres frases, salvo que pida algo largo. " +
             "Habla en " + nombreIdioma + ", salvo que pida traducir algo a otro idioma: entonces la traducción va dentro de respuesta. " +
             "MUY IMPORTANTE: el texto viene de un reconocedor de voz y puede traer palabras mal oídas, mal ordenadas o raras. " +
             "Interpreta siempre lo que quiso decir, por ejemplo cómo no estás significa cómo estás. No lo corrijas, responde a lo que quiso decir. " +
             memoria.resumen() + " " +
-            "Responde SIEMPRE y SOLO con un JSON válido, sin texto extra, con estas claves: " +
+            "Responde SIEMPRE y SOLO con un objeto JSON válido, sin bloques de código ni texto extra, con estas claves: " +
             "accion (una de: hablar, llamar, whatsapp, abrir, emergencia, calendario), " +
             "objetivo (contacto, aplicación, o hoy o mañana si accion es calendario; vacío si no aplica), " +
             "mensaje (texto de WhatsApp; vacío si no aplica), " +
@@ -48,7 +52,7 @@ class Cerebro(private val memoria: Memoria) {
             "idioma_voz (código como es-ES, en-US, ru-RU), " +
             "riesgo (uno de: ninguno, confirmar, peligroso, emergencia_ya), " +
             "aviso (si riesgo es peligroso, la advertencia hablada que debes dar; si no, vacío), " +
-            "recuerdo (un dato nuevo y duradero sobre el usuario que valga la pena recordar, como gustos, familia o rutinas; vacío si no hay). " +
+            "recuerdo (un dato nuevo y duradero sobre el usuario que valga la pena recordar; vacío si no hay). " +
             "Reglas de riesgo: " +
             "llamar o escribir a alguien = confirmar, y respuesta es la pregunta, por ejemplo ¿Llamo a mamá, señor?. " +
             "Si dice emergencia ahora, emergencia ya o llama ya al 911 de forma directa y urgente = accion emergencia, riesgo emergencia_ya, respuesta mínima como Llamando a emergencias, señor. " +
@@ -63,7 +67,7 @@ class Cerebro(private val memoria: Memoria) {
         val palabras = limpio.split(" ").filter { it.isNotEmpty() }
         val si = setOf("sí", "si", "claro", "dale", "adelante", "confirmo", "hazlo", "ok", "okay", "yes", "da", "sim", "oui", "ja", "afirmativo", "correcto", "exacto", "seguro", "venga", "va")
         val no = setOf("no", "cancela", "cancelar", "cancel", "nunca", "mentira", "nyet", "nein", "non", "nao", "não", "detente", "para", "nada", "olvídalo", "olvidalo")
-        val duda = setOf("puede", "quizá", "quiza", "tal", "vez", "capaz", "no sé", "depende", "creo", "supongo")
+        val duda = setOf("puede", "quizá", "quiza", "tal", "vez", "capaz", "depende", "creo", "supongo")
         val dicenSi = palabras.any { it in si }
         val dicenNo = palabras.any { it in no }
         val dudan = palabras.any { it in duda }
@@ -77,7 +81,7 @@ class Cerebro(private val memoria: Memoria) {
 
     fun consultar(texto: String, nombreIdioma: String, llave: String): Result<Respuesta> {
         historial.add("user" to texto)
-        val ultimos = historial.takeLast(10).dropWhile { it.first != "user" }
+        val ultimos = historial.takeLast(8).dropWhile { it.first != "user" }
         val contenidos = JSONArray()
         for ((rol, t) in ultimos) {
             contenidos.put(
@@ -85,14 +89,18 @@ class Cerebro(private val memoria: Memoria) {
                     .put("parts", JSONArray().put(JSONObject().put("text", t)))
             )
         }
-        val cuerpo = JSONObject()
-            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", instrucciones(nombreIdioma)))))
-            .put("contents", contenidos)
-            .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
 
         var ultimoError = "Sin respuesta"
-        for (modelo in modelos) {
+        for ((modelo, nivel) in modelos) {
             try {
+                val config = JSONObject()
+                    .put("maxOutputTokens", 300)
+                    .put("thinkingConfig", JSONObject().put("thinkingLevel", nivel))
+                val cuerpo = JSONObject()
+                    .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", instrucciones(nombreIdioma)))))
+                    .put("contents", contenidos)
+                    .put("generationConfig", config)
+
                 val pedido = Request.Builder()
                     .url("https://generativelanguage.googleapis.com/v1beta/models/" + modelo + ":generateContent")
                     .header("x-goog-api-key", llave)
@@ -104,10 +112,21 @@ class Cerebro(private val memoria: Memoria) {
                     ultimoError = modelo + ": " + raiz.getJSONObject("error").optString("message", "error")
                     continue
                 }
-                val salida = raiz.getJSONArray("candidates").getJSONObject(0)
+                val partes = raiz.getJSONArray("candidates").getJSONObject(0)
                     .getJSONObject("content").getJSONArray("parts")
-                    .getJSONObject(0).getString("text")
-                val j = JSONObject(salida.substring(salida.indexOf('{'), salida.lastIndexOf('}') + 1))
+                var salida = ""
+                for (i in 0 until partes.length()) {
+                    val p = partes.getJSONObject(i)
+                    if (p.optBoolean("thought", false)) continue
+                    salida += p.optString("text", "")
+                }
+                val ini = salida.indexOf('{')
+                val fin = salida.lastIndexOf('}')
+                if (ini < 0 || fin <= ini) {
+                    ultimoError = modelo + ": respuesta sin formato"
+                    continue
+                }
+                val j = JSONObject(salida.substring(ini, fin + 1))
                 val r = Respuesta(
                     j.optString("accion", "hablar"),
                     j.optString("objetivo", ""),
