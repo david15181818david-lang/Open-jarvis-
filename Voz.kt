@@ -23,7 +23,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class Voz(private val contexto: Context, private val llave: String) : TextToSpeech.OnInitListener {
 
@@ -32,14 +34,15 @@ class Voz(private val contexto: Context, private val llave: String) : TextToSpee
     private var foco: AudioFocusRequest? = null
     private var reconocedor: SpeechRecognizer? = null
     private var pista: AudioTrack? = null
+    private var vivo: AtomicBoolean? = null
+    private val FIN = ByteArray(0)
     private var tts: TextToSpeech = TextToSpeech(contexto, this)
     private var ttsListo = false
-    private var hablando = false
 
     private val cliente = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     var alEmpezarAHablar: () -> Unit = {}
@@ -64,29 +67,76 @@ class Voz(private val contexto: Context, private val llave: String) : TextToSpee
     }
 
     private fun terminarHabla() {
-        hablando = false
         alTerminarDeHablar()
     }
 
     fun hablar(texto: String, idioma: String) {
-        hablando = true
+        callar()
         alEmpezarAHablar()
         if (llave.isEmpty()) {
             conTelefono(texto, idioma)
             return
         }
+        val bandera = AtomicBoolean(true)
+        vivo = bandera
+        val cola = LinkedBlockingQueue<ByteArray>()
+        val trozos = partir(texto)
+
         Thread {
-            val pcm = generar(texto)
-            principal.post {
-                if (pcm == null) conTelefono(texto, idioma) else reproducir(pcm)
+            var primero = true
+            for (t in trozos) {
+                if (!bandera.get()) return@Thread
+                val pcm = generar(t)
+                if (pcm == null) {
+                    if (primero) {
+                        bandera.set(false)
+                        principal.post { conTelefono(texto, idioma) }
+                        return@Thread
+                    }
+                    continue
+                }
+                primero = false
+                cola.put(pcm)
             }
+            cola.put(FIN)
+        }.start()
+
+        Thread {
+            var terminoBien = false
+            try {
+                while (bandera.get()) {
+                    val pcm = cola.poll(300, TimeUnit.MILLISECONDS) ?: continue
+                    if (pcm === FIN) {
+                        terminoBien = true
+                        break
+                    }
+                    tocar(pcm, bandera)
+                }
+            } catch (e: Exception) {
+            }
+            if (terminoBien) principal.post { terminarHabla() }
         }.start()
     }
 
+    private fun partir(texto: String): List<String> {
+        val trozos = mutableListOf<String>()
+        var actual = StringBuilder()
+        for (c in texto) {
+            actual.append(c)
+            val minimo = if (trozos.isEmpty()) 15 else 40
+            if ((c == '.' || c == '!' || c == '?' || c == ';' || c == ':') && actual.length >= minimo) {
+                trozos.add(actual.toString().trim())
+                actual = StringBuilder()
+            }
+        }
+        if (actual.isNotBlank()) trozos.add(actual.toString().trim())
+        return trozos
+    }
+
     fun callar() {
+        vivo?.set(false)
         try { pista?.stop() } catch (e: Exception) {}
         try { tts.stop() } catch (e: Exception) {}
-        hablando = false
     }
 
     private fun conTelefono(texto: String, idioma: String) {
@@ -133,31 +183,30 @@ class Voz(private val contexto: Context, private val llave: String) : TextToSpee
         }
     }
 
-    private fun reproducir(pcm: ByteArray) {
-        Thread {
-            try {
-                pista?.release()
-                val minimo = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                val nueva = AudioTrack.Builder()
-                    .setAudioAttributes(AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                    .setAudioFormat(AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(24000)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(maxOf(minimo, pcm.size))
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-                pista = nueva
-                nueva.write(pcm, 0, pcm.size)
-                nueva.play()
-                Thread.sleep(pcm.size / 2 * 1000L / 24000L + 300)
-                nueva.stop()
-            } catch (e: Exception) {
-            }
-            principal.post { terminarHabla() }
-        }.start()
+    private fun tocar(pcm: ByteArray, bandera: AtomicBoolean) {
+        val minimo = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val nueva = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(24000)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(maxOf(minimo, pcm.size))
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        pista = nueva
+        nueva.write(pcm, 0, pcm.size)
+        nueva.play()
+        val total = pcm.size / 2 * 1000L / 24000L + 200
+        var esperado = 0L
+        while (esperado < total && bandera.get()) {
+            Thread.sleep(50)
+            esperado += 50
+        }
+        try { nueva.stop() } catch (e: Exception) {}
+        nueva.release()
     }
 
     private fun bajarMusica() {
@@ -241,6 +290,7 @@ class Voz(private val contexto: Context, private val llave: String) : TextToSpee
     }
 
     fun liberar() {
+        vivo?.set(false)
         subirMusica()
         try { pista?.release() } catch (e: Exception) {}
         try { reconocedor?.destroy() } catch (e: Exception) {}
